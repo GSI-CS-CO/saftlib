@@ -196,6 +196,20 @@ bool FunctionGeneratorImpl::lowFill() const
   return fifo.size() < buffer_size * 2;
 }
 
+
+// only for debug purposes in this branch
+static void printParameterTuple(const ParameterTuple& p) {
+    std::cerr << "ParameterTuple: "
+              << "coeff_a=" << p.coeff_a
+              << ", coeff_b=" << p.coeff_b
+              << ", coeff_c=" << p.coeff_c
+              << ", step=" << static_cast<unsigned>(p.step)
+              << ", freq=" << static_cast<unsigned>(p.freq)
+              << ", shift_a=" << static_cast<unsigned>(p.shift_a)
+              << ", shift_b=" << static_cast<unsigned>(p.shift_b)
+              << "\n";
+}
+
 void FunctionGeneratorImpl::refill(bool first)
 {
   etherbone::Cycle cycle;
@@ -233,7 +247,25 @@ void FunctionGeneratorImpl::refill(bool first)
   }
   
   // our buffers should now agree
-  assert (filled == remaining);
+  //assert (filled == remaining);
+  // replacing assert with if for debugging purposes
+
+  if (filled != remaining) {
+    std::cerr << "BUFFER MISMATCH -> FunctionGenerator: on refill filled != remaining: filled = " << std::endl;
+    std::cerr << "filled: " << filled << std::endl;
+    std::cerr << "remaining: " << remaining << std::endl;
+    std::cerr << "fillLevel: " << fillLevel << std::endl;
+    unsigned fifoSize = fifo.size();
+    std::cerr << "fifo.size: " << fifoSize << std::endl;
+    std::cerr << "write_offset: " << write_offset << std::endl;
+    std::cerr << "read_offset: " << read_offset << std::endl;
+    std::cerr << "amLow: " << std::boolalpha << amLow << std::endl;
+    std::cerr << "wasLow: " << std::boolalpha << wasLow << std::endl;
+    std::cerr << "fifo.back() aka newest element is: " << std::endl;
+    printParameterTuple(fifo.back());
+    std::cerr << "fifo[filled] is: " << std::endl;
+    printParameterTuple(fifo[filled]);
+  }
   
   unsigned todo = fifo.size() - filled; // # of records not yet on LM32
   unsigned space = buffer_size-1 - filled;  // free space on LM32
