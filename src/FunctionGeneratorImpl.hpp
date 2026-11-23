@@ -25,8 +25,8 @@
 #define __STDC_CONSTANT_MACROS
 #include <etherbone.h>
 
-
 #include <deque>
+#include <queue>
 #include <memory>
 #include <boost/circular_buffer.hpp>
 #include <sigc++/sigc++.h>
@@ -143,6 +143,8 @@ class FunctionGeneratorImpl //: public Glib::Object
     
   protected:
     bool lowFill() const;
+    void irq_receiver(eb_data_t msi);
+    void irq_handler();
     void irq_handler(eb_data_t msi);
     void refill(bool);
     void releaseChannel();
@@ -180,6 +182,14 @@ class FunctionGeneratorImpl //: public Glib::Object
     bool armed;
     bool running;
     bool abort;
+
+    saftbus::SourceHandle irqSource;
+    int fifoFileDescriptor;
+
+    struct MSIMessage {
+      eb_data_t msi;
+    };
+    std::queue<MSIMessage> msiMessages;
 
     //sigc::connection resetTimeout;
     saftbus::SourceHandle resetTimeout;

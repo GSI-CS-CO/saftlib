@@ -31,8 +31,12 @@
 #include <TimingReceiver.hpp>
 
 #include <sigc++/sigc++.h>
+#include <sys/eventfd.h>
+
 #include "FunctionGeneratorImpl.hpp"
 #include "fg_regs.h"
+
+#include <fcntl.h>
 //#include "clog.h"
 
 
@@ -68,7 +72,7 @@ FunctionGeneratorImpl::FunctionGeneratorImpl(SAFTd *saft_daemon
    deviceNumber    ((macro >> 16) & 0xFF),
    version         ((macro >>  8) & 0xFF),
    outputWindowSize((macro >>  0) & 0xFF),
-   irq(saftd->request_irq(*mbx, std::bind(&FunctionGeneratorImpl::irq_handler, this, std::placeholders::_1))),
+   irq(saftd->request_irq(*mbx, std::bind(&FunctionGeneratorImpl::irq_receiver, this, std::placeholders::_1))),
    channel(-1), enabled(false), armed(false), running(false), abort(false), resetTimeout(),
    startTag(0), executedParameterCount(0), fillLevel(0), filled(0),
    fifo(16384), // a fifo entry is 12 bytes long. 
@@ -92,7 +96,30 @@ FunctionGeneratorImpl::FunctionGeneratorImpl(SAFTd *saft_daemon
     }
   }
 
+  fifoFileDescriptor = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (fifoFileDescriptor == -1) {
+    std::cerr << "Failed to open FIFO" << std::endl;
+  }
+
+  auto irqHandler = [this](int fd, int condition) -> bool {
+    if (condition & POLLIN) {
+      uint64_t count;
+      ssize_t ret = read(fd, &count, sizeof(count));
+      // trigger irq handler
+      irq_handler();
+    }
+    if (condition & (POLLHUP | POLLERR)) {
+      std::cerr << "FIFO error or hangup" << std::endl;
+    }
+    return true;
+  };
+
   host_slot = mbx->ConfigureSlot(irq->address());
+  
+  auto triggerCondition = POLLIN | POLLHUP | POLLERR;
+  irqSource = saftbus::Loop::get_default().connect<saftbus::IoSource>(
+    irqHandler, fifoFileDescriptor, triggerCondition
+  );
   // eb_address_t mb_base = args.mbx.sdb_component.addr_first;
   // eb_data_t mb_value;
   // unsigned slot = 0;
@@ -127,6 +154,8 @@ FunctionGeneratorImpl::~FunctionGeneratorImpl()
   // device.write(mailbox_slot_address, EB_DATA32, 0xffffffff);
 
   saftbus::Loop::get_default().remove(resetTimeout);
+  saftbus::Loop::get_default().remove(irqSource);
+  close(fifoFileDescriptor);
 }
 
 static unsigned wrapping_sub(unsigned a, unsigned b, unsigned buffer_size)
@@ -245,18 +274,7 @@ void FunctionGeneratorImpl::refill(bool first)
 
 void FunctionGeneratorImpl::irq_handler(eb_data_t msi)
 {
-  // ignore spurious interrupt
-  if (channel == -1) {
-    std::cerr << "FunctionGenerator: received unsolicited IRQ on index " << std::dec << index << std::endl;
-    return;
-  }
-  
-  // microcontroller cannot break this invariant; we always set channel and enabled together
-  assert (enabled);
-  
-  // !!! imprecise; should be timestamped by the hardware
-  uint64_t time = tr->ReadRawCurrentTime();
-  
+  uint64_t timestamp = tr->ReadRawCurrentTime();
   // make sure the evil microcontroller does not violate message sequencing
   if (msi == IRQ_DAT_REFILL) {
     if (!running) {
@@ -293,7 +311,7 @@ void FunctionGeneratorImpl::irq_handler(eb_data_t msi)
       running = true;
       signal_armed.emit(armed);
       signal_running.emit(running);      
-      signal_started.emit(time);
+      signal_started.emit(timestamp);
     }
   } else { // stopped?
     if (armed) {
@@ -310,10 +328,39 @@ void FunctionGeneratorImpl::irq_handler(eb_data_t msi)
       executedParameterCount = ReadExecutedParameterCount();
       running = false;
       signal_running.emit(running);
-      signal_stopped.emit(time, abort, hardwareMacroUnderflow, microControllerUnderflow);
+      signal_stopped.emit(timestamp, abort, hardwareMacroUnderflow, microControllerUnderflow);
       releaseChannel();
     }
   }
+}
+
+void FunctionGeneratorImpl::irq_handler()
+{
+  while (!msiMessages.empty()) {
+    MSIMessage msg = msiMessages.front();
+    msiMessages.pop();
+    irq_handler(msg.msi);
+  }
+}
+
+void FunctionGeneratorImpl::irq_receiver(eb_data_t msi)
+{
+  // ignore spurious interrupt
+  if (channel == -1) {
+    std::cerr << "FunctionGenerator: received unsolicited IRQ on index " << std::dec << index << std::endl;
+    return;
+  }
+  
+  // microcontroller cannot break this invariant; we always set channel and enabled together
+  assert (enabled);
+  
+  // !!! imprecise; should be timestamped by the hardware
+  uint64_t time = tr->ReadRawCurrentTime();
+  
+  msiMessages.push({msi});
+  // write to FIFO to acknowledge the interrupt
+  uint64_t count = 1;
+  ssize_t written = write(fifoFileDescriptor, &count, sizeof(count));
 }
 
 uint64_t ParameterTuple::duration() const
